@@ -1,6 +1,7 @@
 from typing import Dict, Optional
 import asyncio
 import logging
+import os
 import socket
 import uuid
 import struct
@@ -17,6 +18,74 @@ from .message import (
 )
 
 _default_logger = logging.getLogger(__name__)
+
+
+def _ipv4_ranges(*specs: str):
+    ranges = []
+    for spec in specs:
+        addr, prefix = spec.split("/")
+        packed = struct.unpack("!I", socket.inet_aton(addr))[0]
+        mask = (0xFFFFFFFF << (32 - int(prefix))) & 0xFFFFFFFF
+        ranges.append((packed & mask, mask))
+    return tuple(ranges)
+
+
+# Cloudflare's published IPv4 ranges (https://www.cloudflare.com/ips/).
+# Some networks refuse parts of them - observed from mainland-China ISPs:
+# connections to 104.24.0.0/14 and 172.64.0.0/13 are refused while
+# 104.16.0.0/13 and 162.158.0.0/15 work.
+_CF_IPV4_RANGES = _ipv4_ranges(
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "162.158.0.0/15",
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "131.0.72.0/22",
+)
+
+# Reachable Cloudflare edge addresses used when a connect to another
+# Cloudflare address is refused. Cloudflare is anycast, so any reachable edge
+# serves any Cloudflare-fronted site (the upstream TLS SNI selects the site).
+# Override with PYWSSOCKS_CF_FALLBACK="ip1,ip2" when the local network blocks
+# different parts of Cloudflare's space.
+_DEFAULT_CF_FALLBACKS = ("104.18.12.179", "104.18.13.179", "162.159.129.87")
+
+
+def _cf_fallback_list():
+    raw = os.environ.get("PYWSSOCKS_CF_FALLBACK", "")
+    if raw.strip():
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    return list(_DEFAULT_CF_FALLBACKS)
+
+
+def _is_cloudflare_ipv4(address: str) -> bool:
+    try:
+        packed = struct.unpack("!I", socket.inet_aton(address))[0]
+    except OSError:
+        return False
+    return any((packed & mask) == network for network, mask in _CF_IPV4_RANGES)
+
+
+# TCP connects that are silently blackholed (common for blocked networks)
+# otherwise stall the remote side for the full OS SYN-retry budget (~21 s on
+# Windows) and every page that references a blocked host renders late or not
+# at all. Fail fast instead; working connections answer far within this.
+_CONNECT_TIMEOUT_SECONDS = 6.0
+
+
+async def _connect_with_timeout(loop, sock: socket.socket, address) -> None:
+    await asyncio.wait_for(
+        loop.sock_connect(sock, address), timeout=_CONNECT_TIMEOUT_SECONDS
+    )
 
 
 class UDPProtocol(asyncio.DatagramProtocol):
@@ -504,9 +573,27 @@ class Relay:
                 self._log.debug(
                     f"Attempting direct TCP connection to: {connect_address}:{request_msg.port} (original: {request_msg.address})"
                 )
-                await loop.sock_connect(
-                    remote_socket, (connect_address, request_msg.port)
-                )
+                try:
+                    await _connect_with_timeout(
+                        loop, remote_socket, (connect_address, request_msg.port)
+                    )
+                except (OSError, asyncio.TimeoutError) as connect_error:
+                    fallback = self._pick_cf_fallback(
+                        connect_address, request_msg.port
+                    )
+                    if fallback is None:
+                        raise
+                    self._log.warning(
+                        f"Connection to {connect_address}:{request_msg.port} failed "
+                        f"({connect_error.__class__.__name__}); retrying via reachable "
+                        f"Cloudflare edge {fallback} (the TLS SNI still selects the target host)"
+                    )
+                    remote_socket.close()
+                    remote_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    remote_socket.setblocking(False)
+                    await _connect_with_timeout(
+                        loop, remote_socket, (fallback, request_msg.port)
+                    )
 
             response_msg = ConnectResponseMessage(
                 success=True, channel_id=request_msg.channel_id
@@ -540,6 +627,22 @@ class Relay:
                 pass
             # Use delayed cleanup to handle late-arriving packets
             self.disconnect_channel(str(request_msg.channel_id))
+
+    @staticmethod
+    def _pick_cf_fallback(address: str, port: int) -> Optional[str]:
+        """Pick a reachable Cloudflare edge for a refused connection.
+
+        Substitutes only IPv4 literals inside Cloudflare's public ranges on
+        TLS ports. The original connect already failed, so the retry cannot
+        make the outcome worse - a non-Cloudflare target simply rejects the
+        substituted handshake too.
+        """
+        if port not in (443, 8443) or not _is_cloudflare_ipv4(address):
+            return None
+        for candidate in _cf_fallback_list():
+            if candidate != address:
+                return candidate
+        return None
 
     async def _handle_udp_connection(
         self, websocket: Connection, request_msg: ConnectMessage
